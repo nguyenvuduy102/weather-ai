@@ -1,0 +1,112 @@
+name: Weather AI CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: weather-ai-deployment
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set image name
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Build Docker Image
+        run: |
+          docker build -t "$IMAGE:${GITHUB_SHA}" .
+
+      - name: Test API
+        run: |
+          docker run -d \
+            --name weather-ai-test \
+            -p 8000:8000 \
+            "$IMAGE:${GITHUB_SHA}"
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8000/; then
+              docker rm -f weather-ai-test
+              exit 0
+            fi
+            sleep 2
+          done
+
+          docker logs weather-ai-test
+          docker rm -f weather-ai-test
+          exit 1
+
+      - name: Login to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io \
+            -u "${{ github.actor }}" \
+            --password-stdin
+
+      - name: Push Docker Image
+        run: |
+          docker push "$IMAGE:${GITHUB_SHA}"
+          docker tag "$IMAGE:${GITHUB_SHA}" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Test SSH connection
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          ssh -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" \
+            "whoami && hostname && docker --version"
+
+      - name: Deploy to VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          ssh "$VPS_USER@$VPS_HOST" "
+            set -e
+
+            docker pull '$IMAGE:${GITHUB_SHA}'
+
+            docker rm -f weather-ai || true
+
+            docker run -d \
+              --name weather-ai \
+              --restart unless-stopped \
+              -p 127.0.0.1:8000:8000 \
+              '$IMAGE:${GITHUB_SHA}'
+          "
